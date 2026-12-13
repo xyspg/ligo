@@ -1,532 +1,203 @@
-import { useRef, useMemo } from "react";
-import { useFrame } from "@react-three/fiber";
-import { Text, Grid } from "@react-three/drei";
-import * as THREE from "three";
+import { useLayoutEffect, useRef } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import * as T from "three";
+import { EffectComposer, Bloom } from "@react-three/postprocessing";
+import { Camera, type Rig } from "./Camera";
+import { Site } from "./Site";
+import { Instrument, type InstrumentProps } from "./Instrument";
+import { pulse, displacement, relativePower } from "./exhibits";
+import { pi } from "./geometry";
 
-const BEAM_COLOR = "#00ff88";
-const BEAM_EMISSIVE = new THREE.Color(BEAM_COLOR);
-const PHOTON_COUNT = 7;
-const PHOTON_RADIUS = 0.08;
-const ARM_LENGTH = 8;
-const LASER_POS_X = -6;
-const DETECTOR_POS_Z = 3;
-const OSCILLATION_AMP = 0.5;
-const WAVE_SPEED = 2;
-
-// Photon path segments for each beam
-// Beam 1: Laser -> splitter -> X mirror -> splitter -> detector
-// Beam 2: Laser -> splitter -> Z mirror -> splitter -> detector
-
-interface Props {
-  waveOn: boolean;
-  onSignalUpdate: (value: number) => void;
-  onDetectorClick: () => void;
+interface Props extends Rig, Omit<InstrumentProps, "motion"> {
+  exterior: boolean;
+  playing: boolean;
+  rate: number;
+  strength: number;
+  powerRef: React.RefObject<number>;
+  runningRef: React.RefObject<boolean>;
+  onTime: (t: number) => void;
 }
-
-function LaserSource() {
-  const meshRef = useRef<THREE.Mesh>(null);
-  useFrame(({ clock }) => {
-    if (meshRef.current) {
-      const mat = meshRef.current.material as THREE.MeshStandardMaterial;
-      mat.emissiveIntensity = 0.5 + Math.sin(clock.elapsedTime * 8) * 0.3;
-    }
-  });
-  return (
-    <group position={[LASER_POS_X, 0, 0]}>
-      <mesh ref={meshRef}>
-        <boxGeometry args={[0.8, 0.5, 0.5]} />
-        <meshStandardMaterial
-          color="#aaff44"
-          emissive="#aaff44"
-          emissiveIntensity={0.5}
-        />
-      </mesh>
-      <Text
-        position={[0, 0.7, 0]}
-        fontSize={0.35}
-        color="white"
-        anchorX="center"
-      >
-        Laser
-      </Text>
-    </group>
-  );
-}
-
-function BeamSplitter() {
-  return (
-    <group position={[0, 0, 0]}>
-      <mesh rotation={[0, Math.PI / 4, 0]}>
-        <boxGeometry args={[0.7, 0.5, 0.7]} />
-        <meshStandardMaterial
-          color="#88ccff"
-          transparent
-          opacity={0.35}
-          emissive="#88ccff"
-          emissiveIntensity={0.2}
-        />
-      </mesh>
-      <Text
-        position={[0, 0.7, 0]}
-        fontSize={0.3}
-        color="white"
-        anchorX="center"
-      >
-        Beam Splitter
-      </Text>
-    </group>
-  );
-}
-
-function EndMirror({
-  position,
-  rotation,
-  label,
-}: {
-  position: [number, number, number];
-  rotation?: [number, number, number];
-  label?: string;
-}) {
-  return (
-    <group position={position}>
-      <mesh rotation={rotation}>
-        <boxGeometry args={[0.15, 0.8, 1.2]} />
-        <meshStandardMaterial
-          color="#cccccc"
-          metalness={0.9}
-          roughness={0.1}
-          emissive="#446688"
-          emissiveIntensity={0.1}
-        />
-      </mesh>
-      <Text
-        position={[0, 0.9, 0]}
-        fontSize={0.3}
-        color="white"
-        anchorX="center"
-      >
-        {label || "End Mirror"}
-      </Text>
-    </group>
-  );
-}
-
-function ArmLabel({
-  from,
-  to,
-  label,
-}: {
-  from: [number, number, number];
-  to: [number, number, number];
-  label: string;
-}) {
-  const mid: [number, number, number] = [
-    (from[0] + to[0]) / 2,
-    0.6,
-    (from[2] + to[2]) / 2,
-  ];
-  return (
-    <Text position={mid} fontSize={0.25} color="rgba(255,255,255,0.5)" anchorX="center">
-      {label}
-    </Text>
-  );
-}
-
-// A set of photon particles traveling along a path of waypoints
-function PhotonStream({ path, speed }: { path: THREE.Vector3[]; speed: number }) {
-  const meshRefs = useRef<(THREE.Mesh | null)[]>([]);
-
-  // Compute total path length and cumulative distances
-  const { totalLen, cumLens } = useMemo(() => {
-    const cumLens = [0];
-    let total = 0;
-    for (let i = 1; i < path.length; i++) {
-      total += path[i].distanceTo(path[i - 1]);
-      cumLens.push(total);
-    }
-    return { totalLen: total, cumLens };
-  }, [path]);
-
-  useFrame(({ clock }) => {
-    const t = clock.elapsedTime;
-    for (let i = 0; i < PHOTON_COUNT; i++) {
-      const mesh = meshRefs.current[i];
-      if (!mesh) continue;
-      // Each photon is offset evenly along the path
-      const phase = ((t * speed + (i / PHOTON_COUNT) * totalLen) % totalLen + totalLen) % totalLen;
-      // Find which segment
-      let segIdx = 0;
-      for (let s = 1; s < cumLens.length; s++) {
-        if (cumLens[s] >= phase) {
-          segIdx = s - 1;
-          break;
-        }
-      }
-      const segStart = cumLens[segIdx];
-      const segEnd = cumLens[segIdx + 1];
-      const frac = (phase - segStart) / (segEnd - segStart);
-      mesh.position.lerpVectors(path[segIdx], path[segIdx + 1], frac);
-    }
-  });
-
+function Environment() {
+  const get = useThree((s) => s.get);
+  useLayoutEffect(() => {
+    const { scene, gl } = get();
+    const room = new RoomEnvironment(),
+      pmrem = new T.PMREMGenerator(gl);
+    const env = pmrem.fromScene(room);
+    scene.environment = env.texture;
+    room.dispose();
+    pmrem.dispose();
+    return () => {
+      scene.environment = null;
+      env.dispose();
+    };
+  }, [get]);
   return (
     <>
-      {Array.from({ length: PHOTON_COUNT }).map((_, i) => (
-        <mesh key={i} ref={(el) => { meshRefs.current[i] = el; }}>
-          <sphereGeometry args={[PHOTON_RADIUS, 8, 8]} />
-          <meshStandardMaterial
-            color={BEAM_COLOR}
-            emissive={BEAM_COLOR}
-            emissiveIntensity={3}
-          />
-        </mesh>
-      ))}
+      <color attach="background" args={["#07111b"]} />
+      <fog attach="fog" args={["#07111b", 34, 64]} />
+      <directionalLight
+        position={[-7, 12, 6]}
+        intensity={1.12}
+        castShadow
+        shadow-camera-left={-20}
+        shadow-camera-right={20}
+        shadow-camera-top={20}
+        shadow-camera-bottom={-20}
+        shadow-mapSize={[1024, 1024]}
+        shadow-bias={-0.00025}
+        shadow-normalBias={0.02}
+      />
+      <directionalLight
+        position={[8, 5, -5]}
+        intensity={0.48}
+        color="#95ccff"
+      />
+      <EffectComposer multisampling={2}>
+        <Bloom
+          mipmapBlur
+          radius={0.61}
+          intensity={0.55}
+          luminanceThreshold={1.65}
+        />
+      </EffectComposer>
     </>
   );
 }
-
-function SpacetimeRipple({ waveOn }: { waveOn: boolean }) {
-  const ringsRef = useRef<(THREE.Mesh | null)[]>([]);
-  const RING_COUNT = 5;
-
-  useFrame(({ clock }) => {
-    if (!waveOn) return;
-    const t = clock.elapsedTime;
-    for (let i = 0; i < RING_COUNT; i++) {
-      const mesh = ringsRef.current[i];
-      if (!mesh) continue;
-      const phase = ((t * 0.5 + i / RING_COUNT) % 1);
-      const scale = 1 + phase * 12;
-      mesh.scale.set(scale, scale, 1);
-      (mesh.material as THREE.MeshStandardMaterial).opacity = (1 - phase) * 0.12;
-    }
-  });
-
-  if (!waveOn) return null;
-
-  return (
-    <group position={[-8, 0.02, -8]} rotation={[-Math.PI / 2, 0, 0]}>
-      {Array.from({ length: RING_COUNT }).map((_, i) => (
-        <mesh key={i} ref={(el) => { ringsRef.current[i] = el; }}>
-          <ringGeometry args={[0.9, 1, 64]} />
-          <meshStandardMaterial
-            color="#6644ff"
-            emissive="#6644ff"
-            emissiveIntensity={0.5}
-            transparent
-            opacity={0.1}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      ))}
-    </group>
-  );
-}
-
-function InterferenceLabel({ waveOn }: { waveOn: boolean }) {
-  return (
-    <Text
-      position={[0, -0.5, DETECTOR_POS_Z + 1.2]}
-      fontSize={0.2}
-      color={waveOn ? "#ff8844" : "#666666"}
-      anchorX="center"
-      maxWidth={6}
-    >
-      {waveOn
-        ? "Arms unequal → interference pattern changes → signal detected!"
-        : "Destructive interference — no signal."}
-    </Text>
-  );
-}
-
-export function LIGOScene({ waveOn, onSignalUpdate, onDetectorClick }: Props) {
-  // Animated mirror positions
-  const xMirrorX = useRef(ARM_LENGTH);
-  const zMirrorZ = useRef(-ARM_LENGTH);
-  const detectorIntensity = useRef(0);
-
-  // We need to store path vectors that update each frame
-  const splitter = useMemo(() => new THREE.Vector3(0, 0, 0), []);
-  const laserPos = useMemo(() => new THREE.Vector3(LASER_POS_X, 0, 0), []);
-  const detectorPos = useMemo(
-    () => new THREE.Vector3(0, 0, DETECTOR_POS_Z),
-    []
-  );
-
-  // Mutable vectors for animated endpoints
-  const xMirrorPos = useRef(new THREE.Vector3(ARM_LENGTH, 0, 0));
-  const zMirrorPos = useRef(new THREE.Vector3(0, 0, -ARM_LENGTH));
-
-  // Beam path refs (updated in useFrame)
-  const beamXPath = useRef<THREE.Vector3[]>([
-    laserPos.clone(),
-    splitter.clone(),
-    new THREE.Vector3(ARM_LENGTH, 0, 0),
-    splitter.clone(),
-    detectorPos.clone(),
-  ]);
-  const beamZPath = useRef<THREE.Vector3[]>([
-    laserPos.clone(),
-    splitter.clone(),
-    new THREE.Vector3(0, 0, -ARM_LENGTH),
-    splitter.clone(),
-    detectorPos.clone(),
-  ]);
-
-  // Refs for beam segment meshes
-  const xMirrorGroupRef = useRef<THREE.Group>(null);
-  const zMirrorGroupRef = useRef<THREE.Group>(null);
-
-  useFrame(({ clock }) => {
-    const t = clock.elapsedTime;
-    if (waveOn) {
-      const osc = Math.sin(t * WAVE_SPEED);
-      xMirrorX.current = ARM_LENGTH + osc * OSCILLATION_AMP;
-      zMirrorZ.current = -(ARM_LENGTH - osc * OSCILLATION_AMP);
-      detectorIntensity.current = Math.abs(osc) * 1.5;
-    } else {
-      xMirrorX.current = ARM_LENGTH;
-      zMirrorZ.current = -ARM_LENGTH;
-      detectorIntensity.current = 0;
-    }
-
-    onSignalUpdate(waveOn ? Math.sin(t * WAVE_SPEED) : 0);
-
-    // Update mirror group positions
-    if (xMirrorGroupRef.current) {
-      xMirrorGroupRef.current.position.x = xMirrorX.current;
-    }
-    if (zMirrorGroupRef.current) {
-      zMirrorGroupRef.current.position.z = zMirrorZ.current;
-    }
-
-    // Update beam paths
-    xMirrorPos.current.set(xMirrorX.current, 0, 0);
-    zMirrorPos.current.set(0, 0, zMirrorZ.current);
-
-    beamXPath.current[2].copy(xMirrorPos.current);
-    beamZPath.current[2].copy(zMirrorPos.current);
-  });
-
-  return (
-    <>
-      {/* Floor grid */}
-      <Grid
-        args={[30, 30]}
-        position={[0, -0.5, 0]}
-        cellSize={1}
-        cellThickness={0.5}
-        cellColor="#1a1a3a"
-        sectionSize={5}
-        sectionThickness={1}
-        sectionColor="#2a2a4a"
-        fadeDistance={25}
-        infiniteGrid
-      />
-
-      {/* Components */}
-      <LaserSource />
-      <BeamSplitter />
-      <group ref={xMirrorGroupRef} position={[ARM_LENGTH, 0, 0]}>
-        <EndMirror position={[0, 0, 0]} label="End Mirror" />
-      </group>
-      <group ref={zMirrorGroupRef} position={[0, 0, -ARM_LENGTH]}>
-        <EndMirror
-          position={[0, 0, 0]}
-          rotation={[0, Math.PI / 2, 0]}
-          label="End Mirror"
-        />
-      </group>
-      <PhotodetectorAnimated waveOn={waveOn} onClick={onDetectorClick} />
-
-      {/* Arm labels */}
-      <ArmLabel from={[0, 0, 0]} to={[ARM_LENGTH, 0, 0]} label="4 km arm" />
-      <ArmLabel from={[0, 0, 0]} to={[0, 0, -ARM_LENGTH]} label="4 km arm" />
-
-      {/* Beam segments — these are rendered as animated components */}
-      <AnimatedBeams
-        xMirrorX={xMirrorX}
-        zMirrorZ={zMirrorZ}
-      />
-
-      {/* Photon streams */}
-      <PhotonStream path={beamXPath.current} speed={3} />
-      <PhotonStream path={beamZPath.current} speed={3} />
-
-      {/* Spacetime ripple */}
-      <SpacetimeRipple waveOn={waveOn} />
-
-      {/* Interference label */}
-      <InterferenceLabel waveOn={waveOn} />
-    </>
-  );
-}
-
-// Animated beam segments that follow mirror positions
-function AnimatedBeams({
-  xMirrorX,
-  zMirrorZ,
-}: {
-  xMirrorX: React.RefObject<number>;
-  zMirrorZ: React.RefObject<number>;
-}) {
-  // We create cylinder meshes and update them each frame
-  const laserToSplitter = useRef<THREE.Group>(null);
-  const splitterToXMirror = useRef<THREE.Group>(null);
-  const xMirrorToSplitter = useRef<THREE.Group>(null);
-  const splitterToZMirror = useRef<THREE.Group>(null);
-  const zMirrorToSplitter = useRef<THREE.Group>(null);
-  const splitterToDetector = useRef<THREE.Group>(null);
-
-  const beamMaterial = useMemo(
-    () =>
-      new THREE.MeshStandardMaterial({
-        color: BEAM_COLOR,
-        emissive: BEAM_EMISSIVE,
-        emissiveIntensity: 2,
-        transparent: true,
-        opacity: 0.6,
-      }),
-    []
-  );
-
-  const updateBeamCylinder = (
-    group: THREE.Group,
-    from: THREE.Vector3,
-    to: THREE.Vector3
-  ) => {
-    const dir = new THREE.Vector3().subVectors(to, from);
-    const len = dir.length();
-    const mid = new THREE.Vector3().addVectors(from, to).multiplyScalar(0.5);
-    group.position.copy(mid);
-    group.quaternion.setFromUnitVectors(
-      new THREE.Vector3(0, 1, 0),
-      dir.normalize()
-    );
-    // Scale y to match length
-    const mesh = group.children[0] as THREE.Mesh;
-    if (mesh) mesh.scale.set(1, len, 1);
-  };
-
-  const fromVec = useMemo(() => new THREE.Vector3(), []);
-  const toVec = useMemo(() => new THREE.Vector3(), []);
-
+type BeamProps = Pick<Props, "clockRef" | "powerRef" | "tracing"> & {
+  motion: React.RefObject<number>;
+  side: "laser" | "x" | "y" | "out";
+};
+function Beam({ clockRef, powerRef, tracing, motion, side }: BeamProps) {
+  const line = useRef<T.Group>(null!),
+    marker = useRef<T.Group>(null!),
+    dots = useRef<T.Group>(null!);
+  const output = side === "out",
+    source = side === "laser",
+    arm = !output && !source;
+  const len = arm ? 12 : 7;
+  const angle = source ? pi : output ? -pi / 2 : side === "y" ? pi / 2 : 0;
   useFrame(() => {
-    const xEnd = xMirrorX.current;
-    const zEnd = zMirrorZ.current;
-
-    // Laser to splitter
-    if (laserToSplitter.current) {
-      fromVec.set(LASER_POS_X, 0, 0);
-      toVec.set(0, 0, 0);
-      updateBeamCylinder(laserToSplitter.current, fromVec, toVec);
-    }
-    // Splitter to X mirror (outgoing)
-    if (splitterToXMirror.current) {
-      fromVec.set(0, 0, 0);
-      toVec.set(xEnd, 0, 0);
-      updateBeamCylinder(splitterToXMirror.current, fromVec, toVec);
-    }
-    // X mirror to splitter (returning - same visual line)
-    if (xMirrorToSplitter.current) {
-      xMirrorToSplitter.current.visible = false; // same line, skip
-    }
-    // Splitter to Z mirror
-    if (splitterToZMirror.current) {
-      fromVec.set(0, 0, 0);
-      toVec.set(0, 0, zEnd);
-      updateBeamCylinder(splitterToZMirror.current, fromVec, toVec);
-    }
-    if (zMirrorToSplitter.current) {
-      zMirrorToSplitter.current.visible = false;
-    }
-    // Splitter to detector
-    if (splitterToDetector.current) {
-      fromVec.set(0, 0, 0);
-      toVec.set(0, 0, DETECTOR_POS_Z);
-      updateBeamCylinder(splitterToDetector.current, fromVec, toVec);
-    }
+    const t = clockRef.current;
+    const length = arm ? 12 + motion.current * (side === "x" ? 1 : -1) : 7;
+    const progress = tracing ? (source ? Math.max(0, -pulse(t)) : pulse(t)) : 0;
+    const live = source ? t < 4 : output ? t >= 26 : t >= 4 && t < 26;
+    const visible = tracing
+      ? source
+        ? Math.min(t / 4, 1)
+        : arm
+          ? T.MathUtils.clamp((t - 4) / 6, 0, 1)
+          : T.MathUtils.clamp((t - 26) / 4, 0, 1)
+      : 1;
+    const scale = output ? Math.sqrt(powerRef.current) : 1;
+    line.current.visible = visible > 0 && scale > 0.015;
+    line.current.position.x = source ? 7 * (1 - visible) : 0;
+    line.current.scale.set((length / len) * visible, scale, scale);
+    marker.current.visible = tracing && live && scale > 0.015;
+    marker.current.position.x =
+      arm && t >= 10 && t <= 20
+        ? 2 + ((progress - 2) * (length - 2)) / 10
+        : (progress * length) / len;
+    const inbound = source || (arm && ((t >= 10 && t < 15) || t >= 20));
+    marker.current.rotation.y = inbound ? pi : 0;
+    dots.current.visible = !tracing && scale > 0.015;
+    if (!tracing)
+      dots.current.children.forEach((dot, i) => {
+        const d = (t * 3.1 + i * 2.36) % (arm ? length * 2 : length);
+        dot.position.x = source ? length - d : d > length ? 2 * length - d : d;
+        dot.scale.y = dot.scale.z = 0.047 * scale;
+      });
   });
-
-  const cyl = <cylinderGeometry args={[0.02, 0.02, 1, 4]} />;
-
+  return (
+    <group rotation={[0, angle, 0]}>
+      <group ref={line}>
+        {[0.022, 0.066, 0.144].map((r, i) => (
+          <mesh key={r} position={[len / 2, 0, 0]} rotation={[0, 0, pi / 2]}>
+            <cylinderGeometry args={[r, r, len, 12]} />
+            <meshBasicMaterial
+              transparent
+              depthWrite={false}
+              blending={T.AdditiveBlending}
+              toneMapped={false}
+              color={output ? [5, 1.38, 0.12] : [0.12, 3.4, 4.5]}
+              opacity={[1, 0.07, 0.015][i]}
+            />
+          </mesh>
+        ))}
+      </group>
+      <group ref={marker}>
+        <mesh>
+          <sphereGeometry args={[0.123, 24, 16]} />
+          <meshBasicMaterial toneMapped={false} color={[5, 2.8, 0.45]} />
+        </mesh>
+        <mesh position={[-0.33, 0, 0]} rotation={[0, 0, pi / 2]}>
+          <coneGeometry args={[0.103, 0.66, 16]} />
+          <meshBasicMaterial toneMapped={false} color={[4, 1.1, 0.02]} />
+        </mesh>
+        <mesh rotation={[0, pi / 2, 0]}>
+          <torusGeometry args={[0.29, 0.014, 8, 36]} />
+          <meshBasicMaterial color="#ffbe58" toneMapped={false} />
+        </mesh>
+        <pointLight color="#ffad44" intensity={2.25} distance={1.85} />
+      </group>
+      <group ref={dots}>
+        {Array.from({ length: arm ? 10 : 3 }, (_, i) => (
+          <mesh key={i} scale={[0.136, 0.047, 0.047]}>
+            <sphereGeometry args={[1, 10, 6]} />
+            <meshBasicMaterial color={[3, 5, 5]} toneMapped={false} />
+          </mesh>
+        ))}
+      </group>
+    </group>
+  );
+}
+function Laboratory(props: Props) {
+  const motion = useRef(0),
+    lamp = useRef<T.PointLight>(null!);
+  const { clockRef, playing, tracing, strength, powerRef, onTime, rate } =
+    props;
+  useFrame((_, dt) => {
+    if (playing && props.runningRef.current) {
+      clockRef.current += Math.min(0.32, dt) * rate;
+      if (tracing) {
+        clockRef.current = Math.min(clockRef.current, 30);
+        onTime(clockRef.current);
+      }
+    }
+    const t = clockRef.current;
+    const shift = displacement(t, strength);
+    motion.current = 0.16 * shift;
+    powerRef.current = relativePower(shift);
+    lamp.current.intensity = !tracing || t >= 26 ? powerRef.current * 3 : 0;
+  }, -2);
   return (
     <>
-      {[
-        laserToSplitter,
-        splitterToXMirror,
-        xMirrorToSplitter,
-        splitterToZMirror,
-        zMirrorToSplitter,
-        splitterToDetector,
-      ].map((ref, i) => (
-        <group key={i} ref={ref}>
-          <mesh material={beamMaterial}>{cyl}</mesh>
-        </group>
+      <Environment />
+      <Instrument {...props} motion={motion} />
+      {(["laser", "x", "y", "out"] as const).map((side) => (
+        <Beam key={side} {...props} side={side} motion={motion} />
       ))}
+      <pointLight
+        ref={lamp}
+        position={[0, 0.16, 6.61]}
+        distance={2.6}
+        color="#ff7227"
+      />
+      <pointLight
+        position={[0, 0.38, 0]}
+        intensity={0.42}
+        color="#54e0ff"
+        distance={2.4}
+      />
     </>
   );
 }
-
-function PhotodetectorAnimated({
-  waveOn,
-  onClick,
-}: {
-  waveOn: boolean;
-  onClick: () => void;
-}) {
-  const meshRef = useRef<THREE.Mesh>(null);
-
-  useFrame(({ clock }) => {
-    if (!meshRef.current) return;
-    const mat = meshRef.current.material as THREE.MeshStandardMaterial;
-    if (waveOn) {
-      const osc = Math.abs(Math.sin(clock.elapsedTime * WAVE_SPEED));
-      mat.emissiveIntensity = osc * 1.5;
-      mat.color.setStyle(osc > 0.3 ? "#ff8844" : "#553322");
-      mat.emissive.setStyle(osc > 0.3 ? "#ff4400" : "#221100");
-    } else {
-      mat.emissiveIntensity = 0;
-      mat.color.setStyle("#333333");
-      mat.emissive.setStyle("#111111");
-    }
-  });
-
+export function LIGOScene(props: Props) {
   return (
-    <group
-      position={[0, 0, DETECTOR_POS_Z]}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      onPointerOver={(e) => {
-        e.stopPropagation();
-        document.body.style.cursor = "pointer";
-      }}
-      onPointerOut={() => {
-        document.body.style.cursor = "auto";
-      }}
-    >
-      <mesh ref={meshRef}>
-        <boxGeometry args={[0.6, 0.4, 0.6]} />
-        <meshStandardMaterial color="#333333" emissive="#111111" />
-      </mesh>
-      <Text
-        position={[0, 0.6, 0]}
-        fontSize={0.3}
-        color="white"
-        anchorX="center"
-      >
-        Photodetector
-      </Text>
-      <Text
-        position={[0, -0.45, 0]}
-        fontSize={0.15}
-        color="rgba(255,255,255,0.35)"
-        anchorX="center"
-      >
-        (click for detail)
-      </Text>
-    </group>
+    <>
+      <Camera {...props} />
+      {props.exterior ? <Site {...props} /> : <Laboratory {...props} />}
+    </>
   );
 }
